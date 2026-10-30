@@ -83,24 +83,30 @@ class WPTA_LLM {
 
 	/** @return string|WP_Error */
 	private function completions( string $system, string $user ) {
-		$res = wp_remote_post(
-			$this->base_url . '/chat/completions',
-			array(
-				'timeout' => self::timeout(),
-				'headers' => $this->headers(),
-				'body'    => wp_json_encode(
-					array(
-						'model'       => $this->model,
-						'temperature' => 0.2,
-						'stream'      => false,
-						'messages'    => array(
-							array( 'role' => 'system', 'content' => $system ),
-							array( 'role' => 'user', 'content' => $user ),
-						),
-					)
-				),
-			)
+		$args = array(
+			'timeout' => self::timeout(),
+			'headers' => $this->headers(),
+			'body'    => wp_json_encode(
+				array(
+					'model'       => $this->model,
+					'temperature' => 0.2,
+					'stream'      => false,
+					'messages'    => array(
+						array( 'role' => 'system', 'content' => $system ),
+						array( 'role' => 'user', 'content' => $user ),
+					),
+				)
+			),
 		);
+		// Shared and free models are often briefly rate-limited upstream: wait and retry twice before giving up.
+		for ( $try = 0; ; $try++ ) {
+			$res  = wp_remote_post( $this->base_url . '/chat/completions', $args );
+			$code = is_wp_error( $res ) ? 0 : (int) wp_remote_retrieve_response_code( $res );
+			if ( $try >= 2 || ! in_array( $code, array( 429, 502, 503 ), true ) ) {
+				break;
+			}
+			sleep( min( 20, max( 1, (int) wp_remote_retrieve_header( $res, 'retry-after' ) ?: 5 * ( $try + 1 ) ) ) );
+		}
 		$body = self::decode( $res );
 		if ( is_wp_error( $body ) ) {
 			return $body;
@@ -200,6 +206,11 @@ class WPTA_LLM {
 		$body = json_decode( wp_remote_retrieve_body( $res ), true );
 		if ( $code < 200 || $code >= 300 ) {
 			$msg = $body['error']['message'] ?? ( is_string( $body['error'] ?? null ) ? $body['error'] : ( $body['detail'] ?? 'HTTP ' . $code ) );
+			// OpenRouter wraps the upstream provider's reason (rate limits, context length…) in metadata.raw.
+			$raw = $body['error']['metadata']['raw'] ?? '';
+			if ( is_string( $raw ) && '' !== $raw ) {
+				$msg .= ' (' . mb_substr( wp_strip_all_tags( $raw ), 0, 300 ) . ')';
+			}
 			return new WP_Error( 'wpta_llm_http', 'Model API error: ' . $msg, array( 'status' => $code ) );
 		}
 		return is_array( $body ) ? $body : array();
